@@ -66,7 +66,11 @@ void MixerUi::create(CommandHandler handler, void *context) {
   auto *pumps = lv_tabview_add_tab(tabs_, "Дозирование");
   auto *motion = lv_tabview_add_tab(tabs_, "Привод");
   auto *cal = lv_tabview_add_tab(tabs_, "Калибровка");
+#ifdef SMART_MIXER_PANEL_UI
+  auto *link=lv_tabview_add_tab(tabs_,"Связь / Журнал");
+#else
   auto *link = lv_tabview_add_tab(tabs_, "USB / Журнал");
+#endif
   for(auto *tab : {pumps, motion, cal, link}) lv_obj_set_style_pad_all(tab, 12, 0);
   for(int p = 1; p <= 2; ++p) {
     int x = (p - 1) * 388;
@@ -78,7 +82,11 @@ void MixerUi::create(CommandHandler handler, void *context) {
     button(pumps, "Вкл.", x, 198, 110, Action::PumpOn, p);
     button(pumps, "Выкл.", x + 120, 198, 110, Action::PumpOff, p);
   }
+#ifdef SMART_MIXER_PANEL_UI
+  label(pumps,"Ручное включение — до 5 минут. Стоп выключает насосы и движение.",0,266,755);
+#else
   label(pumps, "Следующий насос запускайте после завершения текущей порции.", 0, 266, 755);
+#endif
   // Feedback right here: Arduino may refuse a dose (no homing, pump not calibrated).
   dosingStatus_ = label(pumps, "", 0, 294, 755);
   lv_label_set_long_mode(dosingStatus_, LV_LABEL_LONG_DOT);
@@ -91,7 +99,11 @@ void MixerUi::create(CommandHandler handler, void *context) {
   button(motion, "Найти верхний ноль", 0, 110, 265, Action::Home);
   button(motion, "Управлять энкодером", 285, 110, 245, Action::Encoder);
   button(motion, "Отключить энкодер", 545, 110, 210, Action::EncoderOff);
+#ifdef SMART_MIXER_PANEL_UI
+  label(motion,"STOP доступен при движении. При потере связи Arduino останавливает\nнасосы и привод; удержание сохраняется.",0,190,755);
+#else
   label(motion, "Во время поиска нуля и движения команда STOP не обрабатывается.\nДля немедленной остановки привода отключите силовое питание.", 0, 190, 755);
+#endif
   pump_ = lv_dropdown_create(cal); lv_dropdown_set_options(pump_, "Насос 1\nНасос 2");
   lv_dropdown_set_symbol(pump_, "v");
   lv_obj_set_style_text_font(pump_, &mixer_font_16, 0);
@@ -114,6 +126,10 @@ void MixerUi::create(CommandHandler handler, void *context) {
   // Shows whether each level point was saved or rejected by Arduino.
   calReply_ = label(cal, "", 0, 312, 755);
   lv_label_set_long_mode(calReply_, LV_LABEL_LONG_DOT);
+#ifdef SMART_MIXER_PANEL_UI
+  label(link,"UART 19200 · автоматическое подключение",0,0,750);
+  button(link,"Подготовить память",0,34,290,Action::StorageFormat,0,false);
+#else
   label(link, "USB-порт (Linux)", 0, 0, 240);
   port_ = lv_textarea_create(link); lv_obj_set_pos(port_, 0, 34); lv_obj_set_size(port_, 290, 46);
   lv_textarea_set_one_line(port_, true); lv_textarea_set_max_length(port_, 127);
@@ -121,6 +137,7 @@ void MixerUi::create(CommandHandler handler, void *context) {
   lv_textarea_set_text(port_, "/dev/ttyACM0");
   button(link, "Подключить", 305, 34, 180, Action::Connect, 0, false);
   button(link, "Отключить", 500, 34, 230, Action::Disconnect, 0, false);
+#endif
   connection_ = label(link, "Arduino не подключена", 0, 92, 750);
   lv_label_set_long_mode(connection_, LV_LABEL_LONG_DOT);
   label(link, "Состояние", 0, 120, 280);
@@ -259,11 +276,11 @@ void MixerUi::dispatch(Action a, int p) {
   if(a == Action::Prime || a == Action::Measure || a == Action::CheckDose ||
      a == Action::SaveRate || a == Action::HeightStart) p = lv_dropdown_get_selected(pump_) + 1;
   pending_ = {a, p, value};
-  if(a == Action::Home || a == Action::HeightStart || a == Action::HeightClear || a == Action::SaveRate) {
+  if(a == Action::Home || a == Action::HeightStart || a == Action::HeightClear || a == Action::SaveRate || a == Action::StorageFormat) {
     auto *box = lv_msgbox_create(nullptr);
     lv_obj_set_style_text_font(box, &mixer_font_16, 0);
     lv_msgbox_add_title(box, "Подтверждение");
-    lv_msgbox_add_text(box, a == Action::Home ? "Начать поиск верхнего концевика?" :
+    lv_msgbox_add_text(box, a == Action::StorageFormat ? "Подготовить файловую память панели? Все рецепты, названия и время трасс на панели будут удалены. EEPROM Arduino не меняется." : a == Action::Home ? "Начать поиск верхнего концевика?" :
       a == Action::HeightStart ? "Стереть общую таблицу уровня, найти ноль и налить 5 мл выбранным насосом?" :
       a == Action::HeightClear ? "Стереть общую таблицу уровня из EEPROM?" : "Записать коэффициент насоса в EEPROM?");
     cancelButton(box);
@@ -288,8 +305,12 @@ void MixerUi::setConnection(bool connected, bool working, const char *text) {
   working_ = working;
   lv_label_set_text(connection_, text);
   if(dosingStatus_) lv_label_set_text(dosingStatus_, text);
+#ifdef SMART_MIXER_PANEL_UI
+  if(careStatus_) lv_label_set_text(careStatus_,working ? text : "Ожидаю Arduino по UART. Затем: Привод — Найти верхний ноль");
+#else
   if(careStatus_) lv_label_set_text(careStatus_, working ? text :
     "Сначала: Сервисный режим, USB / Журнал — Подключить; затем Привод — Найти верхний ноль");
+#endif
   for(unsigned i = 0; i < controlCount_; ++i) {
     if(working_) lv_obj_remove_state(controls_[i], LV_STATE_DISABLED);
     else lv_obj_add_state(controls_[i], LV_STATE_DISABLED);
@@ -317,8 +338,8 @@ void MixerUi::setLog(const char *text) {
   lv_label_set_text(dosingReply_, last.empty() ? "" : ("Arduino: " + last).c_str());
   lv_label_set_text(calReply_, last.empty() ? "" : ("Arduino: " + last).c_str());
 }
-void MixerUi::setPort(const char *text) { lv_textarea_set_text(port_, text); }
-const char *MixerUi::port() const { return lv_textarea_get_text(port_); }
+void MixerUi::setPort(const char *text) { if(port_) lv_textarea_set_text(port_, text); }
+const char *MixerUi::port() const { return port_ ? lv_textarea_get_text(port_) : "UART"; }
 void MixerUi::showTab(unsigned i) { showPage(tabs_); lv_tabview_set_active(tabs_, i, LV_ANIM_OFF); }
 
 void MixerUi::showPage(lv_obj_t *page) {
@@ -339,6 +360,14 @@ void MixerUi::updateNavigation() {
   visible(statusButton_, visiblePage_ == tabs_);
   visible(stopButton_, cooking_ || calibrating_);
 }
+namespace {
+lv_obj_t *findDialog(lv_obj_t *root) {
+  if(lv_obj_check_type(root,&lv_msgbox_class)) return root;
+  for(unsigned i=0;i<lv_obj_get_child_count(root);++i) if(auto *box=findDialog(lv_obj_get_child(root,i))) return box;
+  return nullptr;
+}
+}
+void MixerUi::dismissDialogs() { while(auto *box=findDialog(lv_layer_top())) lv_msgbox_close(box); }
 void MixerUi::setCalibrating(bool active) { calibrating_ = active; updateNavigation(); }
 void MixerUi::showNotice(const char *message) {
   auto *box = lv_msgbox_create(nullptr);
@@ -372,7 +401,7 @@ void MixerUi::createRecipePages(lv_obj_t *screen) {
     {"Приготовить\nнапиток", "Выбрать рецепт и налить", Action::Recipes, 0x1A4A52, 0x10303A, &menu_cocktail},
     {"Добавить рецепт", "Название, объёмы, слоями или смешать", Action::NewRecipe, 0x3C3150, 0x281F36, &menu_recipe},
     {"Прокачка и промывка", "Калибровка трассы, промывка каналов", Action::Care, 0x274536, 0x182C22, &menu_care},
-    {"Сервисный режим", "Дозирование, привод, калибровка, USB", Action::Service, 0x2A3F5C, 0x1A283C, &menu_service},
+    {"Сервисный режим", "Дозирование, привод, калибровка, связь", Action::Service, 0x2A3F5C, 0x1A283C, &menu_service},
   };
   for(unsigned i = 0; i < 4; ++i) {
     const bool primary = i == 0;

@@ -1,21 +1,37 @@
 # Smart Mixer
 
 Система автоматизированного приготовления напитков с двумя контроллерами.
-Arduino UNO R4 Minima управляет шаговым приводом через TMC2209 и двумя
+Arduino UNO R4 Minima управляет шаговым приводом через BIGTREETECH TMC2208 V3.0 и двумя
 перистальтическими насосами 12 В через MOSFET-модули. Elecrow CrowPanel ESP32-S3
 7″ Basic Rev3 выводит сенсорный интерфейс на LVGL.
 
-Обычная сборка Arduino управляется через USB Serial. Для проверки связи есть
-отдельная сборка `uart_diagnostics` без движения и включения насосов. CrowPanel
-показывает UART-диагностику с кнопкой PING. Сессия, PING/STATUS и восстановление
-связи реализованы и проверены на компьютере; стендовая проверка ещё предстоит.
-Исполнительные UART-команды пока недоступны.
+Текущие выводы шагового драйвера: **EN — D5, STEP — D6, DIR — D7**.
+Они заданы единым файлом `motion_controller/include/motion_pins.hpp` для
+`uno_r4_minima`, `desktop_usb`, `uart_diagnostics` и `encoder_diagnostics`.
+Пользователь подтвердил основные механизмы, HOME и перемещения на собранном стенде.
+Полная версия интерфейса и калибровка EXEC3 ещё требуют аппаратной приёмки.
+Третий насос планируется на D11; действующие прошивки обслуживают два насоса,
+а команды остановки пока не охватывают D11.
+
+Плату пользователь проектирует самостоятельно. Созданные помощником проекты
+EasyEDA, схемы, таблицы и генераторы из `plate/hardware/pcb/` удалены по его запросу.
+Актуальные электрические подключения находятся в [docs/CONNECTIONS.md](docs/CONNECTIONS.md).
+
+Основная автономная пара — Arduino `panel_uart` и CrowPanel `crowpanel_ui`
+(EXEC3). На панели перенесены общие экраны, рецепты, экранная клавиатура,
+прокачка/промывка и сервис с калибровкой. Каталог хранится в LittleFS панели,
+аппаратная калибровка — в EEPROM Arduino. Прошивки собраны, новый полный UI
+проверен в моделировании, на стенд в рамках переноса не загружался.
+
+[Первый запуск панели и тесты](display_controller/README.md),
+[загрузка](docs/UPLOAD.md), [контракт EXEC3](docs/PROTOCOL.md).
+Диагностическая пара без механизмов — `uart_diagnostics` / `crowpanel_rev3`;
+экран отдельных исполнительных тестов — `crowpanel_control`.
 
 ## Структура
 
-До приезда CrowPanel интерфейс разрабатывается на ноутбуке в LVGL 9.2.2.
-[Запуск и состояние ПК-версии](desktop_controller/README.md).
-Общие экраны сохраняются для переноса на ESP32; текущая прошивка панели сохранена.
+[ПК-версия](desktop_controller/README.md) остаётся симулятором и необязательным
+инструментом USB-управления. Её экраны переиспользуются на ESP32.
 
 ```text
 motion_controller/          PlatformIO-проект Arduino UNO R4 Minima
@@ -23,16 +39,21 @@ motion_controller/          PlatformIO-проект Arduino UNO R4 Minima
   src/main.cpp             управление механизмами и Serial-команды
   include/desktop_recipes.hpp  USB-исполнитель слоёных рецептов в desktop_usb
   src/uart_diagnostics.cpp отдельная прошивка проверки UART без homing
+  src/encoder_diagnostics.cpp проверка энкодера и DIR без STEP
+  include/motion_pins.hpp  общие GPIO EN=D5, STEP=D6, DIR=D7
   include/                 насосы, привод, энкодер, концевик и EEPROM
 display_controller/         PlatformIO-проект CrowPanel ESP32-S3 Rev3
   platformio.ini           настройки ESP32-S3 и LVGL
-  src/main.cpp             RGB-дисплей, GT911 и тестовый интерфейс
+  src/main.cpp             RGB-дисплей, GT911, полный UI или диагностика
+  src/PanelApp.cpp         UART-адаптер общего UI, LittleFS и сценарии
   include/lv_conf.h        конфигурация LVGL
 desktop_controller/         LVGL/SDL-приложение Linux, USB-управление Arduino
-shared/SmartMixerUi/        общие экраны LVGL для ПК и будущей интеграции CrowPanel
+shared/SmartMixerUi/        общие экраны LVGL для ПК и CrowPanel, TouchKeyboard
 shared/SmartMixerControl/   модель приготовления со следованием штока уровню
 docs/                       подключения, загрузка, калибровка и архитектура
 shared/SmartMixerProtocol/  общий C++11-протокол, транспорт и диагностические сессии
+shared/SmartMixerExecution/ клиент/сервер EXEC3, операции и калибровка
+shared/SmartMixerStorage/   каталог панели, CRC32 и восстановление двух снимков
 tests/protocol/             тесты протокола на компьютере через CMake/CTest
 smart_mixer.code-workspace  рабочая область VS Code/VSCodium для обеих прошивок
 ```

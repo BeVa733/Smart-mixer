@@ -106,7 +106,7 @@ public:
       if(now - stageAt_ >= 30000) { fail("MOVE_TIMEOUT"); return 0; }
       target = rim;
     }
-    if(phase_ == DrinkPhase::Lowering && position < -5 && upperLimit) { fail("LIMIT_STUCK"); return 0; }
+    // Downward movement leaves the upper switch; its release distance is mechanical.
     if(target > position && upperLimit) { fail("UNEXPECTED_LIMIT"); return 0; }
     return target > position ? 1 : target < position ? -1 : 0;
   }

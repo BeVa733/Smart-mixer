@@ -37,6 +37,10 @@ public:
     // Boot migrates in RAM only; two different old curves require recalibration.
     return true;
   }
+  bool replace(float rate1,float rate2,const HeightPoint *points,uint8_t count) {
+    if(!(rate1==0 || (rate1>=0.1f && rate1<=20)) || !(rate2==0 || (rate2>=0.1f && rate2<=20)) || !validCurve(count,points)) return false;
+    pump1MlPerSecond=rate1; pump2MlPerSecond=rate2; copyCurve(count,points); conflict_=false; save(); return true;
+  }
   bool heightMigrationConflict() const { return conflict_; }
   void setRate(uint8_t pump, float rate) {
     if(pump == 1) pump1MlPerSecond = rate;

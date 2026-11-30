@@ -2,12 +2,14 @@
 
 #include <Arduino.h>
 
+#include "motion_pins.hpp"
+
 class StepperMotor {
 private:
-  // BIGTREETECH TMC2209 V1.3 in standalone STEP/DIR mode.
-  static constexpr uint8_t STEP_PIN = 7;
-  static constexpr uint8_t DIR_PIN = 5;
-  static constexpr uint8_t ENABLE_PIN = 6;
+  // BIGTREETECH TMC2208 V3.0 in standalone STEP/DIR mode.
+  static constexpr uint8_t STEP_PIN = motion_pins::STEP;
+  static constexpr uint8_t DIR_PIN = motion_pins::DIR;
+  static constexpr uint8_t ENABLE_PIN = motion_pins::EN;
   static constexpr unsigned int STEP_DELAY_US = 500;
   static constexpr unsigned int SLOW_STEP_DELAY_US = 1000;
 
@@ -22,12 +24,12 @@ public:
     setEnabled(true);
   }
 
-  // For the TMC2209 itself, MS1=GND and MS2=GND means 1/8 microstepping.
+  // For the TMC2208 itself, MS1=GND and MS2=GND means 1/8 microstepping.
   // Each STEP pulse below is therefore one 1/8 microstep.
   static constexpr uint8_t MICROSTEPS = 8;
 
   void setEnabled(bool enabled) {
-    // TMC2209 EN is active-low: LOW enables the motor outputs.
+    // TMC2208 EN is active-low: LOW enables the motor outputs.
     digitalWrite(ENABLE_PIN, enabled ? LOW : HIGH);
   }
 

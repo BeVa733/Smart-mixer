@@ -17,6 +17,16 @@ constexpr uint32_t kStatusPeriodMs = 1000;
 // count actually accepted without waiting. A UART-specific adapter owns pacing.
 class Transport {
 public:
+  // One reserved urgent frame. Never interrupt a partially transmitted frame.
+  bool enqueuePriority(const Packet &packet) {
+    if (urgentReady_)
+      return false;
+    if (!encode(packet, urgent_.bytes, sizeof(urgent_.bytes), urgent_.length))
+      return false;
+    urgent_.offset = 0;
+    urgentReady_ = true;
+    return true;
+  }
   bool enqueue(const Packet &packet) {
     if (count_ == kQueueDepth) {
       ++dropped_;
@@ -40,6 +50,7 @@ public:
       const int byte = reader.read();
       if (byte < 0)
         break;
+      ++bytesRead_;
       if (parser_.feed(static_cast<char>(byte), now, packet) == Result::Frame) {
         handler(packet, now);
       }
@@ -47,9 +58,10 @@ public:
   }
 
   template <class Writer> void transmit(Writer &writer) {
-    if (count_ == 0)
+    if (count_ == 0 && !urgentReady_)
       return;
-    Slot &slot = queue_[head_];
+    const bool urgent = urgentReady_ && (count_ == 0 || queue_[head_].offset == 0);
+    Slot &slot = urgent ? urgent_ : queue_[head_];
     const size_t remaining = slot.length - slot.offset;
     const size_t budget = remaining < 32 ? remaining : 32;
     const size_t accepted = writer.tryWrite(slot.bytes + slot.offset, budget);
@@ -60,8 +72,11 @@ public:
     }
     slot.offset += accepted;
     if (slot.offset == slot.length) {
-      head_ = (head_ + 1) % kQueueDepth;
-      --count_;
+      if (urgent) urgentReady_ = false;
+      else {
+        head_ = (head_ + 1) % kQueueDepth;
+        --count_;
+      }
       ++sent_;
     }
   }
@@ -71,10 +86,12 @@ public:
   void clearPending() {
     head_ = 0;
     count_ = 0;
+    urgentReady_ = false;
     parser_.reset();
   }
-  bool idle() const { return count_ == 0; }
+  bool idle() const { return count_ == 0 && !urgentReady_; }
   uint32_t sent() const { return sent_; }
+  uint32_t bytesRead() const { return bytesRead_; }
   uint32_t dropped() const { return dropped_; }
   const Counters &received() const { return parser_.counters(); }
 
@@ -86,10 +103,13 @@ private:
     size_t offset = 0;
   };
   Slot queue_[kQueueDepth];
+  Slot urgent_;
+  bool urgentReady_ = false;
   size_t head_ = 0;
   size_t count_ = 0;
   Parser parser_;
   uint32_t sent_ = 0;
+  uint32_t bytesRead_ = 0;
   uint32_t dropped_ = 0;
 };
 

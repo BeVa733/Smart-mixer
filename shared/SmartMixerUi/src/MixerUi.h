@@ -19,7 +19,7 @@ enum class Action { Connect, Disconnect, Status, Stop, Home, Encoder, Move,
                     // Run a pump for value seconds (Arduino-timed).
                     RunFor,
                     // Leave encoder mode.
-                    EncoderOff };
+                    EncoderOff, StorageFormat };
 struct Command { Action action; int pump; float value; };
 typedef void (*CommandHandler)(void *, const Command &);
 // Ingredient name of a physical pump (1 or 2); empty name means "not set".
@@ -57,6 +57,7 @@ public:
   void rejectRecipe(const char *reason);
   void setCooking(bool ready, bool busy, const char *message, int percent);
   void setCalibrating(bool active);
+  void dismissDialogs();
   lv_obj_t *serviceRoot() const { return tabs_; }
 private:
   struct Binding { MixerUi *ui; Action action; int pump; };

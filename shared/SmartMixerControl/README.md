@@ -13,7 +13,14 @@ FIRST/SECOND — порядковые слои; они могут включат
 Heartbeat и пределы времени действуют на всех активных фазах; арифметика
 времени учитывает rollover uint32.
 
-Arduino-адаптер: `motion_controller/include/desktop_recipes.hpp`, только
-`desktop_usb`. Тесты модели: `desktop_controller/src/test_recipes.cpp`.
-Это отдельный исполнитель рецепта; сервисные homeUp/moveActuator остаются
-блокирующими, а интеграция с кадрированным UART-протоколом ещё предстоит.
+Модель используется двумя Arduino-адаптерами: прежним
+`motion_controller/include/desktop_recipes.hpp` для `desktop_usb` и
+`shared/SmartMixerExecution` для `panel_uart` (EXEC2).
+В UART после возврата к краю отдельно выполняется асинхронный homing;
+DONE выдаётся после него. В desktop пока сохранён прежний блокирующий homeUp.
+
+`AsyncMotion.h` — отдельная C++11-модель HOME/MOVE с ограничением −1000…0,
+отменой, тайм-аутом и сохранением общего положения при шагах рецепта через trackStep.
+Отход вниз допускает ещё нажатый верхний концевик: число шагов его отпускания
+не задано аппаратной калибровкой. STOP и контроль связи обслуживает адаптер.
+Тесты: `desktop_controller/src/test_recipes.cpp`, `tests/protocol/test_execution.cpp`.

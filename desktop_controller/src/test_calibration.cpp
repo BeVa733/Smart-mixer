@@ -48,5 +48,11 @@ int main() {
   both.points2[1].steps = -20; EEPROM.put(0, both); EEPROM.writes = 0;
   PumpCalibration conflict; check(conflict.begin() && conflict.heightMigrationConflict() && conflict.heightPointCount() == 0 && EEPROM.writes == 0,
                                 "conflicting old curves are never silently selected");
+  EEPROM.reset(); PumpCalibration snapshot; PumpCalibration::HeightPoint points[2]; oldCurve(points);
+  check(snapshot.replace(1.25f,0,points,2)&&EEPROM.writes==1,"whole snapshot saved exactly once");
+  PumpCalibration verify; check(verify.begin()&&verify.heightPointCount()==2&&verify.pump1MlPerSecond==1.25f,"whole snapshot readback");
+  check(!snapshot.replace(NAN,1,points,2)&&EEPROM.writes==1,"invalid rate never writes EEPROM");
+  points[1].steps=-200;
+  check(!snapshot.replace(1,1,points,2)&&EEPROM.writes==1,"invalid table never writes EEPROM");
   puts("One common height table, independent rates, EEPROM v1/v2 migration and invalid sample checks passed.");
 }
