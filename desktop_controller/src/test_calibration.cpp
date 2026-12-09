@@ -35,7 +35,12 @@ int main() {
                                    "explicit save uses new format without losing common table");
     reloaded.clearHeight(); check(reloaded.heightPointCount() == 0 && reloaded.pump2MlPerSecond == 1.5f, "clear levels preserves pump rates");
     check(reloaded.addHeightPoint(5, -100) && reloaded.addHeightPoint(10, -90), "shared table accepts ordered samples");
-    check(!reloaded.addHeightPoint(15, -110) && !reloaded.addHeightPoint(10, -80) && !reloaded.addHeightPoint(20, -651), "invalid height samples do not persist");
+    check(!reloaded.addHeightPoint(15, -110) && !reloaded.addHeightPoint(10, -80) && !reloaded.addHeightPoint(20, 5), "invalid height samples do not persist");
+    reloaded.clearHeight();
+    check(!reloaded.addHeightPoint(5, -1001), "height below the 1000-microstep limit rejected");
+    check(reloaded.addHeightPoint(5, -1000) && reloaded.addHeightPoint(10, -700), "deep glass down to the limit accepted");
+    PumpCalibration deep; check(deep.begin() && deep.heightPointCount() == 2 && deep.heightPoints()[0].steps == -1000,
+                                "deep height table survives EEPROM reload");
   }
   EEPROM.reset(); Legacy both; both.count1 = both.count2 = 2; oldCurve(both.points1); oldCurve(both.points2);
   EEPROM.put(0, both); EEPROM.writes = 0;
@@ -43,5 +48,11 @@ int main() {
   both.points2[1].steps = -20; EEPROM.put(0, both); EEPROM.writes = 0;
   PumpCalibration conflict; check(conflict.begin() && conflict.heightMigrationConflict() && conflict.heightPointCount() == 0 && EEPROM.writes == 0,
                                 "conflicting old curves are never silently selected");
+  EEPROM.reset(); PumpCalibration snapshot; PumpCalibration::HeightPoint points[2]; oldCurve(points);
+  check(snapshot.replace(1.25f,0,points,2)&&EEPROM.writes==1,"whole snapshot saved exactly once");
+  PumpCalibration verify; check(verify.begin()&&verify.heightPointCount()==2&&verify.pump1MlPerSecond==1.25f,"whole snapshot readback");
+  check(!snapshot.replace(NAN,1,points,2)&&EEPROM.writes==1,"invalid rate never writes EEPROM");
+  points[1].steps=-200;
+  check(!snapshot.replace(1,1,points,2)&&EEPROM.writes==1,"invalid table never writes EEPROM");
   puts("One common height table, independent rates, EEPROM v1/v2 migration and invalid sample checks passed.");
 }

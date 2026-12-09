@@ -22,10 +22,9 @@ public:
     digitalWrite(controlPin, enabled ? HIGH : LOW);
   }
 
+  // 0 (or less) = not calibrated: dosing by volume is refused.
   void setFlowRate(float flowMlPerSecond) {
-    if (flowMlPerSecond > 0) {
-      mlPerSecond = flowMlPerSecond;
-    }
+    mlPerSecond = flowMlPerSecond > 0 ? flowMlPerSecond : 0.0f;
   }
 
   void stop() {
@@ -46,6 +45,17 @@ public:
       return;
     }
 
+    doseStartedAt = millis();
+    dosing = true;
+    setEnabled(true);
+  }
+
+  // Run for a fixed time, independent of the flow-rate calibration.
+  void startFor(unsigned long durationMs) {
+    if (durationMs == 0) {
+      return;
+    }
+    doseDurationMs = durationMs;
     doseStartedAt = millis();
     dosing = true;
     setEnabled(true);

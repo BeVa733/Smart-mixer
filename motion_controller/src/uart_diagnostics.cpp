@@ -1,5 +1,6 @@
 #include "diagnostic_uart.hpp"
 #include <Arduino.h>
+#include "motion_pins.hpp"
 #include <DiagnosticLink.h>
 
 // Dedicated read-only bench firmware. No EEPROM writes, homing, stepping,
@@ -16,14 +17,14 @@ void setup() {
   // No motor holding load may be attached to this bench image: EN disables it.
   digitalWrite(8, LOW);
   digitalWrite(10, LOW);
-  digitalWrite(7, LOW);
-  digitalWrite(5, LOW);
-  digitalWrite(6, HIGH);
+  digitalWrite(motion_pins::STEP, LOW);
+  digitalWrite(motion_pins::DIR, LOW);
+  digitalWrite(motion_pins::EN, HIGH);
   pinMode(8, OUTPUT);
   pinMode(10, OUTPUT);
-  pinMode(7, OUTPUT);
-  pinMode(5, OUTPUT);
-  pinMode(6, OUTPUT);
+  pinMode(motion_pins::STEP, OUTPUT);
+  pinMode(motion_pins::DIR, OUTPUT);
+  pinMode(motion_pins::EN, OUTPUT);
   pinMode(9, INPUT_PULLUP);
   pinMode(LED_BUILTIN, OUTPUT);
   Serial.begin(115200);

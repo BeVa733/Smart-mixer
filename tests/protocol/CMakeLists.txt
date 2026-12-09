@@ -31,3 +31,43 @@ if(ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_link_options(link_tests PRIVATE -fsanitize=address,undefined)
 endif()
 add_test(NAME link_tests COMMAND link_tests)
+
+add_executable(execution_tests test_execution.cpp
+    ../../shared/SmartMixerExecution/src/ExecutionLink.cpp
+    ../../shared/SmartMixerProtocol/src/SmartMixerProtocol.cpp)
+target_include_directories(execution_tests PRIVATE
+    ../../shared/SmartMixerProtocol/src ../../shared/SmartMixerControl/src
+    ../../shared/SmartMixerExecution/src)
+set_target_properties(execution_tests PROPERTIES
+    CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_compile_options(execution_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+if(ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(execution_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(execution_tests PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME execution_tests COMMAND execution_tests)
+
+add_executable(execution_baud_tests test_execution_baud.cpp
+    ../../shared/SmartMixerExecution/src/ExecutionLink.cpp
+    ../../shared/SmartMixerProtocol/src/SmartMixerProtocol.cpp)
+target_include_directories(execution_baud_tests PRIVATE
+    ../../shared/SmartMixerProtocol/src ../../shared/SmartMixerControl/src
+    ../../shared/SmartMixerExecution/src)
+set_target_properties(execution_baud_tests PROPERTIES
+    CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_compile_options(execution_baud_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+if(ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(execution_baud_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(execution_baud_tests PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME execution_baud_tests COMMAND execution_baud_tests)
+
+add_executable(catalog_tests test_catalog.cpp ../../shared/SmartMixerStorage/src/PanelCatalog.cpp)
+target_include_directories(catalog_tests PRIVATE ../../shared/SmartMixerStorage/src ../../shared/SmartMixerUi/src)
+set_target_properties(catalog_tests PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+target_compile_options(catalog_tests PRIVATE -Wall -Wextra -Wpedantic -Werror)
+if(ENABLE_SANITIZERS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(catalog_tests PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(catalog_tests PRIVATE -fsanitize=address,undefined)
+endif()
+add_test(NAME catalog_tests COMMAND catalog_tests)

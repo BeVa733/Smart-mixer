@@ -22,7 +22,8 @@ list(FILTER LVGL_SOURCES EXCLUDE REGEX "/lv_sdl_keyboard\\.c$")
 set_property(TARGET lvgl PROPERTY SOURCES ${LVGL_SOURCES})
 target_sources(lvgl PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/SdlKeyboard.cpp")
 target_link_libraries(lvgl PUBLIC PkgConfig::SDL2 m)
-add_library(smart_mixer_ui ../shared/SmartMixerUi/src/MixerUi.cpp ../shared/SmartMixerUi/src/NumericInput.cpp ../shared/SmartMixerUi/src/mixer_font_16.c)
+add_library(smart_mixer_ui ../shared/SmartMixerUi/src/TouchKeyboard.cpp ../shared/SmartMixerUi/src/MixerUi.cpp ../shared/SmartMixerUi/src/NumericInput.cpp ../shared/SmartMixerUi/src/mixer_font_16.c
+            ../shared/SmartMixerUi/src/mixer_font_title.c ../shared/SmartMixerUi/src/menu_images.c)
 target_include_directories(smart_mixer_ui PUBLIC ../shared/SmartMixerUi/src)
 target_link_libraries(smart_mixer_ui PUBLIC lvgl)
 add_executable(smart_mixer src/main.cpp src/UsbController.cpp src/RecipeStore.cpp)
@@ -49,3 +50,22 @@ target_compile_options(usb_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME usb_pty COMMAND usb_tests)
 add_test(NAME ui_smoke COMMAND smart_mixer --smoke-test)
 set_tests_properties(ui_smoke PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")
+
+# Exercise the actual panel adapter and panel-specific UI under SDL, with only
+# the hardware clock and Flash filesystem replaced by test devices.
+get_target_property(PANEL_UI_SOURCES smart_mixer_ui SOURCES)
+add_library(smart_mixer_panel_ui ${PANEL_UI_SOURCES})
+target_compile_definitions(smart_mixer_panel_ui PRIVATE SMART_MIXER_PANEL_UI)
+target_include_directories(smart_mixer_panel_ui PUBLIC ../shared/SmartMixerUi/src ../shared/SmartMixerControl/src)
+target_link_libraries(smart_mixer_panel_ui PUBLIC lvgl)
+add_executable(panel_tests src/test_panel.cpp ../display_controller/src/PanelApp.cpp
+    ../shared/SmartMixerExecution/src/ExecutionLink.cpp
+    ../shared/SmartMixerProtocol/src/SmartMixerProtocol.cpp
+    ../shared/SmartMixerStorage/src/PanelCatalog.cpp)
+target_compile_definitions(panel_tests PRIVATE SMART_MIXER_FULL_UI)
+target_include_directories(panel_tests PRIVATE src/panel_stubs ../display_controller/src
+    ../shared/SmartMixerExecution/src ../shared/SmartMixerProtocol/src ../shared/SmartMixerStorage/src)
+target_link_libraries(panel_tests PRIVATE smart_mixer_panel_ui)
+target_compile_options(panel_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME panel_integration COMMAND panel_tests)
+set_tests_properties(panel_integration PROPERTIES ENVIRONMENT "SDL_VIDEODRIVER=dummy")

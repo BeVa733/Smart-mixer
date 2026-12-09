@@ -139,16 +139,86 @@ int main() {
   }
   check(order, "first pump selection replaces height table selection");
   lv_dropdown_set_selected(order, 1);
+  lv_obj_t *modeDropdown = nullptr;
+  for(uint32_t i = 0; i < lv_obj_get_child_count(ui.recipeEditorRoot()) && !modeDropdown; ++i) {
+    auto *child = lv_obj_get_child(ui.recipeEditorRoot(), i);
+    if(lv_obj_check_type(child, &lv_dropdown_class) && child != order) modeDropdown = child;
+  }
+  check(modeDropdown && lv_dropdown_get_selected(modeDropdown) == 0, "new recipe is layered by default");
   auto *save = findButton(lv_screen_active(), "Сохранить рецепт"); lv_obj_send_event(save, LV_EVENT_CLICKED, nullptr);
-  check(saved.size() == 1 && saved[0].name == "Лимонад" && saved[0].ml1 == 20 && saved[0].ml2 == 30 && saved[0].firstPump == 2, "save recipe with chosen first pump");
+  check(saved.size() == 1 && saved[0].name == "Лимонад" && saved[0].ml1 == 20 && saved[0].ml2 == 30 && saved[0].firstPump == 2 &&
+        saved[0].layered, "save recipe with chosen first pump");
+  lv_dropdown_set_selected(modeDropdown, 1); lv_obj_send_event(save, LV_EVENT_CLICKED, nullptr);
+  check(saved.size() == 2 && !saved[1].layered, "mixed mode saved from editor");
+  saved.pop_back(); recipeActions.pop_back(); lv_dropdown_set_selected(modeDropdown, 0);
   lv_textarea_set_text(recipeFields[1], "0"); lv_textarea_set_text(recipeFields[2], "0");
   lv_obj_send_event(save, LV_EVENT_CLICKED, nullptr); check(saved.size() == 1, "zero-volume recipe rejected");
   saved[0].id = 1; ui.setRecipes(saved); ui.setCooking(true, false, "ready", 0); ui.showRecipes();
   auto *prepare = findButton(lv_screen_active(), "Приготовить"); lv_obj_send_event(prepare, LV_EVENT_CLICKED, nullptr);
-  check(recipeActions.size() == 1, "prepare requires confirmation");
+  check(recipeActions.size() == 2 && recipeActions.back() == RecipeAction::Check, "prepare is checked, then confirmed");
   auto *confirm = findButton(lv_layer_top(), "Подтвердить"); check(confirm, "recipe confirmation modal");
   lv_obj_send_event(confirm, LV_EVENT_CLICKED, nullptr);
   check(recipeActions.back() == RecipeAction::Prepare, "confirmed prepare callback");
+  ui.setCooking(false, false, "not ready", 0); ui.showRecipes(); pump();
+  check(!lv_obj_has_state(prepare, LV_STATE_DISABLED), "prepare stays clickable to explain why it is impossible");
+  struct Rejecting { MixerUi *ui; int checks; } rejecting{&ui, 0};
+  ui.setRecipeHandler([](void *p, RecipeAction action, const Recipe &) {
+    auto *ctx = static_cast<Rejecting *>(p);
+    if(action == RecipeAction::Check) { ++ctx->checks; ctx->ui->rejectRecipe("Не выполнен поиск верхнего нуля."); }
+    else throw std::runtime_error("rejected recipe must not be prepared");
+  }, &rejecting);
+  lv_obj_send_event(prepare, LV_EVENT_CLICKED, nullptr); pump();
+  check(rejecting.checks == 1 && !findButton(lv_layer_top(), "Подтвердить"), "rejected recipe has no confirmation");
+  auto *reason = findButton(lv_layer_top(), "Понятно"); check(reason, "rejection reason window");
+  lv_obj_send_event(reason, LV_EVENT_CLICKED, nullptr); pump();
+  ui.showTab(1); pump();
+  size_t before = commands.size();
+  lv_obj_send_event(findButton(ui.serviceRoot(), "Отключить энкодер"), LV_EVENT_CLICKED, nullptr);
+  check(commands.size() == before + 1 && commands.back().action == Action::EncoderOff, "encoder mode can be switched off");
+  ui.showHeightTable("5 мл -> -900 микрошагов\n10 мл -> -880 микрошагов"); pump();
+  auto *tableOk = findButton(lv_layer_top(), "Понятно"); check(tableOk, "height table window");
+  lv_obj_send_event(tableOk, LV_EVENT_CLICKED, nullptr); pump();
+  // Priming and washing page.
+  std::vector<std::pair<int, std::string>> names;
+  ui.setChannelHandler([](void *p, int pump, const std::string &name) {
+    static_cast<std::vector<std::pair<int, std::string>> *>(p)->push_back({pump, name});
+  }, &names);
+  ui.setChannelNames("Гренадин", "");
+  ui.showMain(); pump();
+  auto *care = findButton(lv_screen_active(), "Прокачка и промывка"); check(care, "main menu care card");
+  lv_obj_send_event(care, LV_EVENT_CLICKED, nullptr); pump();
+  check(lv_obj_is_visible(ui.careRoot()) && lv_obj_is_visible(backButton), "care page with back button");
+  lv_obj_t *channel = nullptr;
+  for(uint32_t i = 0; i < lv_obj_get_child_count(ui.careRoot()); ++i) {
+    auto *child = lv_obj_get_child(ui.careRoot(), i);
+    if(lv_obj_check_type(child, &lv_dropdown_class)) channel = child;
+  }
+  check(channel && strstr(lv_dropdown_get_options(channel), "Гренадин"), "ingredient names shown for channels");
+  lv_dropdown_set_selected(channel, 1); lv_obj_send_event(channel, LV_EVENT_VALUE_CHANGED, nullptr);
+  before = commands.size();
+  lv_obj_send_event(findButton(ui.careRoot(), "Калибровать"), LV_EVENT_CLICKED, nullptr);
+  check(commands.size() == before + 1 && commands.back().action == Action::Prime && commands.back().pump == 2, "prime calibration starts selected channel");
+  lv_obj_send_event(findButton(ui.careRoot(), "Жидкость пошла"), LV_EVENT_CLICKED, nullptr);
+  check(commands.back().action == Action::PrimeMeasured && commands.back().pump == 2, "liquid arrival ends calibration of selected channel");
+  before = commands.size();
+  lv_obj_send_event(findButton(ui.careRoot(), "Прокачать"), LV_EVENT_CLICKED, nullptr);
+  check(commands.size() == before, "uncalibrated line cannot be primed by time");
+  auto *noticeOk = findButton(lv_layer_top(), "Понятно"); check(noticeOk, "uncalibrated line is explained");
+  lv_obj_send_event(noticeOk, LV_EVENT_CLICKED, nullptr);
+  ui.setPrimeTimes(0, 12.5f);
+  lv_obj_send_event(findButton(ui.careRoot(), "Прокачать"), LV_EVENT_CLICKED, nullptr);
+  check(commands.back().action == Action::RunFor && commands.back().pump == 2 && commands.back().value == 12.5f, "prime runs calibrated line time");
+  before = commands.size();
+  lv_obj_send_event(findButton(ui.careRoot(), "Раствором"), LV_EVENT_CLICKED, nullptr);
+  check(commands.size() == before, "washing requires confirmation");
+  auto *run = findButton(lv_layer_top(), "Выполнить"); check(run, "washing confirmation modal");
+  lv_obj_send_event(run, LV_EVENT_CLICKED, nullptr);
+  check(commands.back().action == Action::RunFor && commands.back().pump == 2 && commands.back().value == 25.0f, "washing runs line time x passes");
+  std::vector<lv_obj_t *> careFields; collect(ui.careRoot(), careFields);
+  check(careFields.size() == 2, "care fields: ingredient name and wash passes");
+  lv_textarea_set_text(careFields[0], "  Сок  ");
+  lv_obj_send_event(findButton(ui.careRoot(), "Сохранить"), LV_EVENT_CLICKED, nullptr);
+  check(names.size() == 1 && names[0].first == 2 && names[0].second == "Сок", "ingredient name saved for selected pump");
   puts("SDL keyboard: all fields, no duplicate digits, filtering, decimals, editing, ranges and typed dose passed.");
   lv_sdl_quit(); lv_deinit();
 }

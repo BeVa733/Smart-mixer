@@ -1,0 +1,8 @@
+# Single application; phone editing does not implement OTA firmware updates.
+# Preserve the original NVS and LittleFS offsets/sizes. Never erase/upload FS
+# when upgrading from the default two-slot table: existing catalogs stay put.
+# Name, Type, SubType, Offset, Size, Flags
+nvs, data, nvs, 0x9000, 0x5000,
+app0, app, factory, 0x10000, 0x280000,
+spiffs, data, spiffs, 0x290000, 0x160000,
+coredump, data, coredump, 0x3F0000, 0x10000,
