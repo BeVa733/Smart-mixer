@@ -18,6 +18,8 @@ extern "C" void *smart_mixer_lvgl_pool_alloc(size_t) { return uiMemoryPool; }
 #include <esp_random.h>
 #include <esp_timer.h>
 #include <lvgl.h>
+#include "RgbFrameSync.h"
+#include "RgbRefreshGate.h"
 
 namespace {
 
@@ -49,8 +51,10 @@ struct EspWriter {
 
 constexpr uint16_t SCREEN_WIDTH = 800;
 constexpr uint16_t SCREEN_HEIGHT = 480;
-constexpr uint32_t PIXEL_CLOCK_HZ = 24000000;
-constexpr uint16_t BOUNCE_BUFFER_LINES = 10;
+// 20 MHz (~41 Hz) leaves bandwidth for Wi-Fi/Flash/PSRAM. Porches/polarities
+// remain the verified Rev3 values. The larger bounce pair tolerates IRQ jitter.
+constexpr uint32_t PIXEL_CLOCK_HZ = 20000000;
+constexpr uint16_t BOUNCE_BUFFER_LINES = 16;
 constexpr size_t RGB565_BYTES_PER_PIXEL = 2;
 constexpr size_t FRAME_BUFFER_BYTES =
     SCREEN_WIDTH * SCREEN_HEIGHT * RGB565_BYTES_PER_PIXEL;
@@ -114,6 +118,7 @@ public:
     if (result == ESP_OK) {
       esp_lcd_rgb_panel_event_callbacks_t callbacks = {};
       callbacks.on_vsync = onVSync;
+      callbacks.on_frame_buf_complete = onFrameComplete;
       result = esp_lcd_rgb_panel_register_event_callbacks(panelHandle_,
                                                           &callbacks, this);
     }
@@ -143,27 +148,33 @@ public:
     return index < 2 ? frameBuffers_[index] : nullptr;
   }
 
-  bool present(uint8_t *buffer, uint32_t timeoutMs = 50) {
-    if (buffer != frameBuffers_[0] && buffer != frameBuffers_[1]) {
+  void attach(lv_display_t *lvDisplay) { refreshGate_.attach(lvDisplay); }
+  bool present(lv_display_t *lvDisplay,uint8_t *buffer) {
+    if ((buffer != frameBuffers_[0] && buffer != frameBuffers_[1]) || !refreshGate_.queued(lvDisplay)) {
+      refreshGate_.fail();
       return false;
     }
-
-    const uint32_t startVSync = vsyncCount_;
     const esp_err_t result = esp_lcd_panel_draw_bitmap(
         panelHandle_, 0, 0, SCREEN_WIDTH, SCREEN_HEIGHT, buffer);
     if (result != ESP_OK) {
+      refreshGate_.fail();
       return false;
     }
-
-    const int64_t timeoutAt =
-        esp_timer_get_time() + static_cast<int64_t>(timeoutMs) * 1000;
-    while (vsyncCount_ == startVSync) {
-      if (esp_timer_get_time() >= timeoutAt) {
-        return false;
-      }
-      taskYIELD();
-    }
+    const uint32_t now=millis();
+    portENTER_CRITICAL(&syncMux_);sync_.submitted(now);portEXIT_CRITICAL(&syncMux_);
     return true;
+  }
+
+  // Called on the UI thread, never from an ISR. Only the refresh timer is
+  // paused; input timers and UART remain serviced while a frame is pending.
+  void service() {
+    if(refreshGate_.failed()||!refreshGate_.pending()) return;
+    const uint32_t now=millis();
+    portENTER_CRITICAL(&syncMux_);const auto result=sync_.poll(now);portEXIT_CRITICAL(&syncMux_);
+    if(result==RgbFrameSync::Timeout) ++vsyncFailures;
+    if(result!=RgbFrameSync::Complete) return;
+    refreshGate_.complete();
+    if(!lit_) { digitalWrite(BACKLIGHT_PIN,HIGH);lit_=true; }
   }
 
 private:
@@ -171,13 +182,22 @@ private:
                                 const esp_lcd_rgb_panel_event_data_t *,
                                 void *userContext) {
     auto *self = static_cast<CrowPanelRgbDisplay *>(userContext);
-    self->vsyncCount_ = self->vsyncCount_ + 1;
+    portENTER_CRITICAL_ISR(&self->syncMux_);self->sync_.onVsync();portEXIT_CRITICAL_ISR(&self->syncMux_);
+    return false;
+  }
+  static bool IRAM_ATTR onFrameComplete(esp_lcd_panel_handle_t,
+                                      const esp_lcd_rgb_panel_event_data_t *,void *context) {
+    auto *self=static_cast<CrowPanelRgbDisplay *>(context);
+    portENTER_CRITICAL_ISR(&self->syncMux_);self->sync_.onFrameComplete();portEXIT_CRITICAL_ISR(&self->syncMux_);
     return false;
   }
 
   esp_lcd_panel_handle_t panelHandle_ = nullptr;
   uint8_t *frameBuffers_[2] = {nullptr, nullptr};
-  volatile uint32_t vsyncCount_ = 0;
+  RgbFrameSync sync_;
+  portMUX_TYPE syncMux_=portMUX_INITIALIZER_UNLOCKED;
+  RgbRefreshGate refreshGate_;
+  bool lit_=false;
 };
 
 CrowPanelRgbDisplay display;
@@ -316,10 +336,9 @@ void pollTouchController() {
 void displayFlush(lv_display_t *lvDisplay, const lv_area_t *area,
                   uint8_t *pixelMap) {
   (void)area;
-  if (!display.present(pixelMap)) {
+  if (!display.present(lvDisplay,pixelMap)) {
     ++vsyncFailures;
   }
-  lv_display_flush_ready(lvDisplay);
 }
 
 void touchRead(lv_indev_t *, lv_indev_data_t *data) {
@@ -332,8 +351,8 @@ void touchRead(lv_indev_t *, lv_indev_data_t *data) {
 }
 
 #ifdef SMART_MIXER_EXECUTION
-lv_obj_t *motionButtons[12] = {};
-const int controlActions[] = {0,10,-10,2,101,102,201,202,301,302,303,304};
+lv_obj_t *motionButtons[14] = {};
+const int controlActions[] = {0,10,-10,2,101,102,103,201,202,203,301,302,303,304};
 lv_obj_t *confirmation = nullptr;
 int pendingMotion = 0;
 uint32_t confirmationSession = 0;
@@ -386,7 +405,7 @@ void createTouchTestScreen() {
 
   lv_obj_t *subtitle = lv_label_create(screen);
 #ifdef SMART_MIXER_EXECUTION
-  lv_label_set_text(subtitle, "EXEC3 / motion, pumps and recipe tests");
+  lv_label_set_text(subtitle, "EXEC6 / motion, pumps and recipe tests");
 #else
   lv_label_set_text(subtitle, "UART diagnostics / 19200 8N1 / protocol v1");
 #endif
@@ -411,12 +430,12 @@ void createTouchTestScreen() {
 
 #ifdef SMART_MIXER_EXECUTION
   const char *names[] = {"HOME","UP 10","DOWN 10","STOP",
-    "P1: 1 sec","P2: 1 sec","P1: 5 ml","P2: 5 ml",
+    "P1: 1 sec","P2: 1 sec","P3: 1 sec","P1: 5 ml","P2: 5 ml","P3: 5 ml",
     "Layers 1>2","Layers 2>1","Mix 1>2","Mix 2>1"};
-  for (unsigned i=0;i<12;++i) {
+  for (unsigned i=0;i<14;++i) {
     auto *control=lv_button_create(screen);
-    lv_obj_set_size(control,175,45);
-    lv_obj_set_pos(control,20+(i%4)*195,300+(i/4)*52);
+    lv_obj_set_size(control,175,40);
+    lv_obj_set_pos(control,20+(i%4)*195,280+(i/4)*44);
     lv_obj_set_style_bg_color(control,lv_color_hex(i==3 ? 0xB91C1C : 0x2563EB),0);
     auto *label=lv_label_create(control); lv_label_set_text(label,names[i]); lv_obj_center(label);
     lv_obj_add_event_cb(control,motionClicked,LV_EVENT_CLICKED,
@@ -459,7 +478,7 @@ void updateDiagnosticsScreen(uint32_t now) {
   updatedAt = now;
 #ifdef SMART_MIXER_EXECUTION
   char text[180];
-  snprintf(text, sizeof(text), "%s / EXEC3 / session %lu",
+  snprintf(text, sizeof(text), "%s / EXEC6 / session %lu",
            linkClient.ready() ? "CONNECTED" : "CONNECTING",
            static_cast<unsigned long>(linkClient.session()));
   setLabelIfChanged(linkLabel, text);
@@ -470,7 +489,7 @@ void updateDiagnosticsScreen(uint32_t now) {
            linkClient.ready() ? (linkClient.limit() ? "active" : "free") : "unknown",
            position, linkClient.busy() ? "yes" : "no");
   setLabelIfChanged(motionLabel, text);
-  for (unsigned i=0;i<12;++i) {
+  for (unsigned i=0;i<14;++i) {
     const bool enabled=i==3 || (linkClient.ready() && !linkClient.busy() &&
                       (i==0 || linkClient.homed()));
     if (enabled) lv_obj_remove_state(motionButtons[i], LV_STATE_DISABLED);
@@ -489,8 +508,8 @@ void updateDiagnosticsScreen(uint32_t now) {
   snprintf(text, sizeof(text), "%s %u%% / pump %u / %s", linkClient.operationPhase(), linkClient.progress(), linkClient.pump(), linkClient.message());
   setLabelIfChanged(errorLabel,text);
   if(linkClient.ready() && linkClient.calibrationKnown())
-    snprintf(text,sizeof(text),"P1 %.3f ml/s / P2 %.3f ml/s / height points %u / recipes 20+20 ml",
-             linkClient.rateUlPerSecond(1)/1000.0,linkClient.rateUlPerSecond(2)/1000.0,linkClient.heightCount());
+    snprintf(text,sizeof(text),"P1 %.3f / P2 %.3f / P3 %.3f ml/s / points %u",
+             linkClient.rateUlPerSecond(1)/1000.0,linkClient.rateUlPerSecond(2)/1000.0,linkClient.rateUlPerSecond(3)/1000.0,linkClient.heightCount());
   else snprintf(text,sizeof(text),"Calibration unavailable / no automatic restart");
   setLabelIfChanged(counterLabel,text);
 #else
@@ -574,9 +593,11 @@ bool initializeLvgl() {
   }
 
   lv_display_t *lvDisplay = lv_display_create(SCREEN_WIDTH, SCREEN_HEIGHT);
+  display.attach(lvDisplay);
   lv_display_set_color_format(lvDisplay, LV_COLOR_FORMAT_RGB565);
   lv_display_set_flush_cb(lvDisplay, displayFlush);
-  lv_display_set_buffers(lvDisplay, frameBuffer0, frameBuffer1,
+  // esp_lcd initially scans framebuffer 0. Start drawing into framebuffer 1.
+  lv_display_set_buffers(lvDisplay, frameBuffer1, frameBuffer0,
                          FRAME_BUFFER_BYTES, LV_DISPLAY_RENDER_MODE_FULL);
 
   lv_indev_t *input = lv_indev_create();
@@ -627,7 +648,6 @@ void setup() {
     return;
   }
 
-  digitalWrite(BACKLIGHT_PIN, HIGH);
   lv_timer_handler();
   uiReady = true;
 }
@@ -652,10 +672,11 @@ void loop() {
     linkClient.tick(now, esp_random(), linkTransport);
     linkTransport.transmit(linkWriter);
 #ifdef SMART_MIXER_FULL_UI
-    panelApp.poll(now,vsyncFailures);
+    panelApp.poll(now,vsyncFailures,&linkTransport);
 #else
     updateDiagnosticsScreen(now);
 #endif
+    display.service();
     lv_timer_handler();
   }
   delay(5);

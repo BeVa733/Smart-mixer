@@ -49,9 +49,28 @@ bool named(const Packet &p, const char *name) { return !strcmp(p.name, name); }
 void copyText(char *out, size_t size, const char *text) { snprintf(out, size, "%s", text); }
 }
 
+void ExecutionServer::begin(uint32_t now, bool limit) {
+  // Startup homing is local and bounded even before a UART session exists.
+  if(busy() || maintenance_) return;
+  motion_.startHome(now);
+  motion_.tick(now,limit);
+  kind_=motion_.busy() ? BootHome : Idle;
+  result_=motion_.busy() ? "RUNNING" : "OK";
+}
+const char *ExecutionServer::prepareOperation(const Packet &request,uint32_t now,bool limit) {
+  const bool mix=named(request,"MIX");
+  const char *failure=mix ? startRecipe(request,now,true) : startPump(request,now,true);
+  if(failure) return failure;
+  motion_.startHome(now);
+  if(!limit) { kind_=BeforeOperation; return nullptr; }
+  // Anchor at the physical switch, including any drift while EN was disabled.
+  motion_.tick(now,true);
+  return mix ? startRecipe(request,now) : startPump(request,now);
+}
+
 bool ExecutionServer::setCalibration(const ExecutionCalibration &value) {
   if (busy() || value.count > 20) return false;
-  for (unsigned i = 0; i < 2; ++i)
+  for (unsigned i = 0; i < 3; ++i)
     if (value.rateUlPerSecond[i] && (value.rateUlPerSecond[i] < 100 || value.rateUlPerSecond[i] > 20000)) return false;
   for (unsigned i = 0; i < value.count; ++i)
     if (!value.heights[i].ml || value.heights[i].steps < -1000 || value.heights[i].steps > 0 ||
@@ -62,20 +81,38 @@ bool ExecutionServer::persist(const ExecutionCalibration &next) {
   if(!persist_ || !persist_(persistContext_,next)) return false;
   calibration_=next; ++revision_; return true;
 }
-int8_t ExecutionServer::encoderStep(int8_t direction,bool limit) {
-  if(!session_ || !encoder_ || busy() || !motion_.homed() || (direction!=1 && direction!=-1) ||
-     (direction>0 && limit)) return 0;
-  return motion_.trackStep(direction) ? direction : 0;
+bool ExecutionServer::encoderTurn(int8_t direction) {
+  if(!session_ || !encoder_ || maintenance_ || busy() || heightMarkRequested_ || !motion_.homed() ||
+     (direction!=1 && direction!=-1)) return false;
+  int32_t target=motion_.position()+encoderPending_+direction*8;
+  if(target>0) target=0;
+  if(target < -1000) target=-1000;
+  encoderPending_=static_cast<int16_t>(target-motion_.position());
+  return true;
+}
+bool ExecutionServer::requestHeightMark() {
+  if(!session_ || maintenance_ || !heightActive_ || busy() || heightMarkRequested_) return false;
+  heightMarkRequested_=true; return true;
+}
+const char *ExecutionServer::markHeight() {
+  if(!heightActive_ || kind_!=Idle) return "NOT_READY";
+  auto next=calibration_;
+  if(next.count>=20 || (next.count && (heightMl_<=next.heights[next.count-1].ml || motion_.position()<next.heights[next.count-1].steps))) return "OUT_OF_RANGE";
+  next.heights[next.count].ml=heightMl_; next.heights[next.count].steps=motion_.position(); ++next.count;
+  if(!persist(next)) return "SAVE_FAILED";
+  encoderPending_=0;
+  if(next.count==20) { heightActive_=false; encoder_=false; return nullptr; }
+  heightMl_+=5; kind_=HeightPending; encoder_=false; return nullptr;
 }
 const char *ExecutionServer::service(const Packet &request,uint32_t now) {
   const char *text=request.arguments; int64_t pump=0,value=0;
   if(named(request,"ENCODER")) {
     if(!integer(text,"enabled=",0,1,value)) return "BAD_ARGUMENTS";
     if(value && !motion_.homed()) return "NOT_HOMED";
-    encoder_=value!=0; return nullptr;
+    encoder_=value!=0; encoderPending_=0; return nullptr;
   }
   if(named(request,"SAVE_RATE")) {
-    if(!takeInteger(text,"pump=",1,2,pump) || !takeInteger(text,"mass_mg=",1,999990,value,true)) return "BAD_ARGUMENTS";
+    if(!takeInteger(text,"pump=",1,3,pump) || !takeInteger(text,"mass_mg=",1,999990,value,true)) return "BAD_ARGUMENTS";
     const uint32_t rate=static_cast<uint32_t>((value+10)/20); // Water, 20-second measurement.
     if(rate<100 || rate>20000) return "OUT_OF_RANGE";
     auto next=calibration_; next.rateUlPerSecond[pump-1]=rate;
@@ -87,8 +124,7 @@ const char *ExecutionServer::service(const Packet &request,uint32_t now) {
     return persist(next) ? nullptr : "SAVE_FAILED";
   }
   if(named(request,"HCAL_START")) {
-    if(!integer(text,"pump=",1,2,pump)) return "BAD_ARGUMENTS";
-    if(!motion_.homed()) return "NOT_HOMED";
+    if(!integer(text,"pump=",1,3,pump)) return "BAD_ARGUMENTS";
     if(!calibration_.rateUlPerSecond[pump-1]) return "NOT_CALIBRATED";
     if(!persist_) return "SAVE_FAILED";
     heightActive_=true; heightPump_=static_cast<uint8_t>(pump); heightMl_=5;
@@ -96,17 +132,14 @@ const char *ExecutionServer::service(const Packet &request,uint32_t now) {
   }
   if(named(request,"HCAL_MARK")) {
     if(text[0]) return "BAD_ARGUMENTS";
-    if(!heightActive_ || kind_!=Idle) return "NOT_READY";
-    auto next=calibration_;
-    if(next.count>=20 || (next.count && (heightMl_<=next.heights[next.count-1].ml || motion_.position()<next.heights[next.count-1].steps))) return "OUT_OF_RANGE";
-    next.heights[next.count].ml=heightMl_; next.heights[next.count].steps=motion_.position(); ++next.count;
-    if(!persist(next)) return "SAVE_FAILED";
-    if(next.count==20) { heightActive_=false; encoder_=false; return nullptr; }
-    heightMl_+=5; kind_=HeightPending; encoder_=false; return nullptr;
+    return markHeight();
   }
   return "UNSUPPORTED_COMMAND";
 }
 const char *ExecutionServer::operationPhase() const {
+  if(maintenance_) return "MAINTENANCE";
+  if(kind_==BootHome) return "BOOT_HOME";
+  if(kind_==BeforeOperation) return "PRE_HOME";
   if(kind_==HeightHome) return "HCAL_HOME";
   if(kind_==HeightPending) return "HCAL_PENDING";
   if(kind_==HeightFill) return "HCAL_FILL";
@@ -120,6 +153,7 @@ const char *ExecutionServer::operationPhase() const {
     case DrinkPhase::Lowering: return "LOWERING";
     case DrinkPhase::FirstLayer: return "FIRST";
     case DrinkPhase::SecondLayer: return "SECOND";
+    case DrinkPhase::ThirdLayer: return "THIRD";
     case DrinkPhase::Returning: return "RETURNING";
     default: return "FINISHING";
     }
@@ -139,6 +173,7 @@ void ExecutionServer::stop(const char *reason) {
   motion_.stop(reason);
   if (recipe_.active()) recipe_.cancel();
   kind_ = Idle; pump_ = 0; result_ = reason; heightActive_=false; encoder_=false;
+  encoderPending_=0; heightMarkRequested_=false;
 }
 void ExecutionServer::expire(uint32_t now, Transport &transport) {
   if (!(session_ || challenged_) || now - heartbeatAt_ < kLinkTimeoutMs) return;
@@ -147,12 +182,11 @@ void ExecutionServer::expire(uint32_t now, Transport &transport) {
   transport.clearPending();
   for (auto &record : history_) record.valid = false;
 }
-const char *ExecutionServer::startPump(const Packet &request, uint32_t now) {
+const char *ExecutionServer::startPump(const Packet &request, uint32_t now, bool validateOnly) {
   const char *text = request.arguments; int64_t pump, amount;
   const bool dose = named(request, "DOSE");
-  if (!takeInteger(text, "pump=", 1, 2, pump) ||
+  if (!takeInteger(text, "pump=", 1, 3, pump) ||
       !takeInteger(text, dose ? "volume_ul=" : "duration_ms=", 1, dose ? 1000000 : 600000, amount, true)) return "BAD_ARGUMENTS";
-  if (!motion_.homed()) return "NOT_HOMED";
   uint64_t duration = static_cast<uint64_t>(amount);
   if (dose) {
     const uint32_t rate = calibration_.rateUlPerSecond[pump-1];
@@ -160,21 +194,24 @@ const char *ExecutionServer::startPump(const Packet &request, uint32_t now) {
     duration = (static_cast<uint64_t>(amount) * 1000 + rate - 1) / rate;
   }
   if (!duration || duration > 1800000) return "OUT_OF_RANGE";
+  if(validateOnly) return nullptr;
+  if(!motion_.homed()) return "NOT_HOMED";
   pump_ = static_cast<uint8_t>(pump); pumpAt_ = now; pumpDuration_ = static_cast<uint32_t>(duration);
   kind_ = TimedPump; pumpPhase_ = dose ? "DOSE" : "RUN_FOR";
   return nullptr;
 }
-const char *ExecutionServer::startRecipe(const Packet &request, uint32_t now) {
-  const char *text = request.arguments; int64_t volumes[2], first, layered;
+const char *ExecutionServer::startRecipe(const Packet &request, uint32_t now, bool validateOnly) {
+  const char *text = request.arguments; int64_t volumes[3], first, reverse, layered;
   if (!takeInteger(text, "v1_ul=", 0, 1000000, volumes[0]) ||
       !takeInteger(text, "v2_ul=", 0, 1000000, volumes[1]) ||
-      !takeInteger(text, "first=", 1, 2, first) ||
+      !takeInteger(text, "v3_ul=", 0, 1000000, volumes[2]) ||
+      !takeInteger(text, "first=", 1, 3, first) ||
+      !takeInteger(text, "reverse=", 0, 1, reverse) ||
       !takeInteger(text, "layered=", 0, 1, layered, true) ||
-      (!volumes[0] && !volumes[1]) || volumes[0] % 1000 || volumes[1] % 1000) return "BAD_ARGUMENTS";
-  if (!motion_.homed()) return "NOT_HOMED";
+      (!volumes[0] && !volumes[1] && !volumes[2]) || volumes[0] % 1000 || volumes[1] % 1000 || volumes[2] % 1000) return "BAD_ARGUMENTS";
   if (calibration_.count < 2) return "NOT_CALIBRATED";
-  uint32_t durations[2] = {};
-  for (unsigned i = 0; i < 2; ++i) {
+  uint32_t durations[3] = {};
+  for (unsigned i = 0; i < 3; ++i) {
     if (!volumes[i]) continue;
     const uint32_t rate = calibration_.rateUlPerSecond[i];
     if (!rate) return "NOT_CALIBRATED";
@@ -183,11 +220,13 @@ const char *ExecutionServer::startRecipe(const Packet &request, uint32_t now) {
     durations[i] = static_cast<uint32_t>(duration);
   }
   // Protocol history owns deduplication, including across session changes.
-  recipe_ = RecipeExecution();
-  if (!recipe_.start(request.id, static_cast<uint16_t>(volumes[0]/1000), static_cast<uint16_t>(volumes[1]/1000),
-                     durations[0], durations[1], calibration_.heights, calibration_.count, now,
-                     static_cast<uint8_t>(first), layered != 0)) return "OUT_OF_RANGE";
-  kind_ = Drink; stepAt_ = now; return nullptr;
+  RecipeExecution candidate;
+  const uint16_t ml[3] = {static_cast<uint16_t>(volumes[0]/1000), static_cast<uint16_t>(volumes[1]/1000), static_cast<uint16_t>(volumes[2]/1000)};
+  if (!candidate.start(request.id, ml, durations, calibration_.heights, calibration_.count, now,
+                     static_cast<uint8_t>(first), reverse != 0, layered != 0)) return "OUT_OF_RANGE";
+  if(validateOnly) return nullptr;
+  if(!motion_.homed()) return "NOT_HOMED";
+  recipe_=candidate; kind_ = Drink; stepAt_ = now; return nullptr;
 }
 
 void ExecutionServer::save(const Packet &request, const Packet &reply) {
@@ -209,11 +248,17 @@ int8_t ExecutionServer::tick(uint32_t now, bool limit, Transport &transport) {
   now_=now;
   expire(now, transport);
   int8_t direction = 0;
-  if (kind_ == Motion || kind_ == AfterHome || kind_==HeightHome) {
+  if (kind_ == BootHome || kind_ == BeforeOperation || kind_ == Motion || kind_ == AfterHome || kind_==HeightHome) {
+    const bool homing=motion_.homing();
     direction = motion_.tick(now, limit);
     if (!motion_.busy()) {
       result_=motion_.result();
-      if(kind_==HeightHome && !strcmp(result_,"OK")) {
+      if(homing && strcmp(result_,"OK")) {
+        maintenance_=true; motion_.invalidate(); pump_=0; heightActive_=encoder_=false; kind_=Idle;
+      } else if(kind_==BeforeOperation) {
+        const char *failure=named(active_.request,"MIX") ? startRecipe(active_.request,now) : startPump(active_.request,now);
+        if(failure) { result_=failure; kind_=Idle; }
+      } else if(kind_==HeightHome && !strcmp(result_,"OK")) {
         auto next=calibration_; next.count=0;
         if(persist(next)) kind_=HeightPending;
         else { kind_=Idle; result_="SAVE_FAILED"; heightActive_=false; }
@@ -244,6 +289,21 @@ int8_t ExecutionServer::tick(uint32_t now, bool limit, Transport &transport) {
       }
     }
   }
+  if(kind_==Idle && encoder_ && encoderPending_ && now-stepAt_>=1) {
+    const int8_t wanted=encoderPending_>0 ? 1 : -1;
+    if((wanted>0 && limit) || !motion_.trackStep(wanted)) encoderPending_=0;
+    else { encoderPending_-=wanted; direction=wanted; stepAt_=now; }
+  }
+  // Persist only after the last requested STEP was physically emitted by the caller.
+  if(heightMarkRequested_ && !encoderPending_ && !direction && kind_==Idle) {
+    heightMarkRequested_=false;
+    const char *failure=markHeight();
+    result_=failure ? failure : "OK";
+    Packet event; event.session=session_; event.id=1; event.type=Type::Event;
+    copyText(event.name,sizeof(event.name),"HCAL_MARK");
+    snprintf(event.arguments,sizeof(event.arguments),"code=%s",result_);
+    transport.enqueue(event); // Informational only: never retried as a physical command.
+  }
   finish(transport); return direction;
 }
 void ExecutionServer::status(Packet &reply, bool limit) const {
@@ -269,7 +329,7 @@ void ExecutionServer::handle(const Packet &request, uint32_t now, bool limit, Tr
       // HELLO cannot keep an existing executable lease alive.
       if (!session_) heartbeatAt_ = now;
       snprintf(reply.arguments, sizeof(reply.arguments),
-               "version=1,nonce=%lu,role=MOTION,features=EXEC3", static_cast<unsigned long>(nonce_));
+               "version=1,nonce=%lu,role=MOTION,features=EXEC6", static_cast<unsigned long>(nonce_));
     }
   } else if (named(request, "OPEN")) {
     if (!integer(request.arguments, "nonce=", 1, UINT32_MAX, value)) error(reply, "BAD_ARGUMENTS");
@@ -280,7 +340,7 @@ void ExecutionServer::handle(const Packet &request, uint32_t now, bool limit, Tr
         for (auto &record : history_) record.valid = false;
         heartbeatAt_ = now;
       }
-      session_ = nonce_; strcpy(reply.arguments, "mode=EXEC3");
+      session_ = nonce_; strcpy(reply.arguments, "mode=EXEC6");
     }
   } else if (!session_ || request.session != session_) error(reply, "WRONG_SESSION");
   else if (named(request, "PING") || named(request, "GET_STATUS")) {
@@ -295,9 +355,10 @@ void ExecutionServer::handle(const Packet &request, uint32_t now, bool limit, Tr
     if (request.arguments[0]) error(reply, "BAD_ARGUMENTS");
     else {
       reply.type = Type::Status;
-      snprintf(reply.arguments, sizeof(reply.arguments), "r1_ul_s=%lu,r2_ul_s=%lu,points=%u,rev=%lu",
+      snprintf(reply.arguments, sizeof(reply.arguments), "r1_ul_s=%lu,r2_ul_s=%lu,r3_ul_s=%lu,points=%u,rev=%lu",
                static_cast<unsigned long>(calibration_.rateUlPerSecond[0]),
-               static_cast<unsigned long>(calibration_.rateUlPerSecond[1]), calibration_.count,static_cast<unsigned long>(revision_));
+               static_cast<unsigned long>(calibration_.rateUlPerSecond[1]),
+               static_cast<unsigned long>(calibration_.rateUlPerSecond[2]), calibration_.count,static_cast<unsigned long>(revision_));
     }
   } else if (named(request, "GET_HEIGHT")) {
     const char *text=request.arguments; int64_t revision;
@@ -346,7 +407,8 @@ void ExecutionServer::handle(const Packet &request, uint32_t now, bool limit, Tr
         const unsigned stoppedPump=pump_;
         stop("CANCELLED"); finish(transport);
         snprintf(reply.arguments,sizeof(reply.arguments),"code=OK,elapsed_ms=%lu,pump=%u",static_cast<unsigned long>(elapsed),stoppedPump);
-      } else if (busy()) error(reply, "BUSY");
+      } else if (maintenance_) error(reply,"SERVICE_REQUIRED");
+      else if (busy() || heightMarkRequested_ || (encoderPending_ && named(request,"HCAL_MARK"))) error(reply, "BUSY");
       else if(heightActive_ && !named(request,"MOVE") && !named(request,"HCAL_MARK") && !named(request,"ENCODER")) error(reply,"BUSY");
       else {
         const char *failure = nullptr;
@@ -354,12 +416,11 @@ void ExecutionServer::handle(const Packet &request, uint32_t now, bool limit, Tr
         else if (named(request, "MOVE")) {
           failure = motion_.startMove(static_cast<int32_t>(value), now);
           if (!failure) kind_ = Motion;
-        } else if (named(request, "MIX")) failure = startRecipe(request, now);
-        else if(named(request,"DOSE") || named(request,"RUN_FOR")) failure=startPump(request,now);
+        } else if (named(request, "MIX") || named(request,"DOSE") || named(request,"RUN_FOR")) failure=prepareOperation(request,now,limit);
         else failure=service(request,now);
         if (failure) error(reply, failure);
         else {
-          if(!named(request,"ENCODER")) encoder_=false;
+          if(!named(request,"ENCODER")) { encoder_=false; encoderPending_=0; }
           if(busy()) {
             result_="RUNNING"; reply.type=Type::Ack; strcpy(reply.arguments,"state=RUNNING");
             active_.valid=true; active_.request=request; active_.reply=reply;
@@ -374,32 +435,34 @@ void ExecutionServer::handle(const Packet &request, uint32_t now, bool limit, Tr
 }
 
 bool ExecutionClient::requestHome() {
-  if (!ready() || busy() || stopping_) return false;
+  if (!ready() || maintenance_ || busy() || stopping_) return false;
   queued_ = Home; return true;
 }
 bool ExecutionClient::requestMove(int32_t steps) {
-  if (!ready() || busy() || stopping_ || !homed_ || !steps || steps < -1000 || steps > 1000) return false;
+  if (!ready() || maintenance_ || busy() || stopping_ || !homed_ || !steps || steps < -1000 || steps > 1000) return false;
   queued_ = Move; move_ = steps; return true;
 }
 bool ExecutionClient::requestDose(uint8_t pump, uint32_t volumeUl) {
-  if (!ready() || busy() || !homed_ || !calibrationKnown_ || pump < 1 || pump > 2 || !volumeUl || volumeUl > 1000000) return false;
+  if (!ready() || maintenance_ || busy() || !calibrationKnown_ || pump < 1 || pump > 3 || !volumeUl || volumeUl > 1000000) return false;
   snprintf(queuedArgs_, sizeof(queuedArgs_), "pump=%u,volume_ul=%lu", pump, static_cast<unsigned long>(volumeUl));
   queued_ = Dose; return true;
 }
 bool ExecutionClient::requestRunFor(uint8_t pump, uint32_t durationMs) {
-  if (!ready() || busy() || !homed_ || pump < 1 || pump > 2 || !durationMs || durationMs > 600000) return false;
+  if (!ready() || maintenance_ || busy() || pump < 1 || pump > 3 || !durationMs || durationMs > 600000) return false;
   snprintf(queuedArgs_, sizeof(queuedArgs_), "pump=%u,duration_ms=%lu", pump, static_cast<unsigned long>(durationMs));
   queued_ = RunFor; return true;
 }
-bool ExecutionClient::requestMix(uint32_t volume1Ul, uint32_t volume2Ul, uint8_t firstPump, bool layered) {
-  if (!ready() || busy() || !homed_ || !calibrationKnown_ || volume1Ul > 1000000 || volume2Ul > 1000000 ||
-      (!volume1Ul && !volume2Ul) || volume1Ul % 1000 || volume2Ul % 1000 || firstPump < 1 || firstPump > 2) return false;
-  snprintf(queuedArgs_, sizeof(queuedArgs_), "v1_ul=%lu,v2_ul=%lu,first=%u,layered=%u",
-           static_cast<unsigned long>(volume1Ul), static_cast<unsigned long>(volume2Ul), firstPump, layered ? 1U : 0U);
+bool ExecutionClient::requestMix(uint32_t volume1Ul, uint32_t volume2Ul, uint32_t volume3Ul,
+                                 uint8_t firstPump, bool reverseOrder, bool layered) {
+  if (!ready() || maintenance_ || busy() || !calibrationKnown_ || volume1Ul > 1000000 || volume2Ul > 1000000 || volume3Ul > 1000000 ||
+      (!volume1Ul && !volume2Ul && !volume3Ul) || volume1Ul % 1000 || volume2Ul % 1000 || volume3Ul % 1000 || firstPump < 1 || firstPump > 3) return false;
+  snprintf(queuedArgs_, sizeof(queuedArgs_), "v1_ul=%lu,v2_ul=%lu,v3_ul=%lu,first=%u,reverse=%u,layered=%u",
+           static_cast<unsigned long>(volume1Ul), static_cast<unsigned long>(volume2Ul), static_cast<unsigned long>(volume3Ul),
+           firstPump, reverseOrder ? 1U : 0U, layered ? 1U : 0U);
   queued_ = Mix; return true;
 }
 bool ExecutionClient::requestService(const char *name,const char *arguments) {
-  if(!ready() || busy() || strlen(name)>24 || strlen(arguments)>99) return false;
+  if(!ready() || maintenance_ || busy() || strlen(name)>24 || strlen(arguments)>99) return false;
   if(strcmp(name,"SAVE_RATE") && strcmp(name,"HCAL_START") && strcmp(name,"HCAL_MARK") && strcmp(name,"HCAL_CLEAR") && strcmp(name,"ENCODER")) return false;
   copyText(queuedName_,sizeof(queuedName_),name); copyText(queuedArgs_,sizeof(queuedArgs_),arguments);
   queued_=Service; return true;
@@ -489,6 +552,14 @@ void ExecutionClient::tick(uint32_t now, uint32_t freshToken, Transport &transpo
 }
 void ExecutionClient::handle(const Packet &reply, uint32_t now, Transport &transport) {
   if (reply.session != (phase_ == Hello ? 0 : session_) || phase_ == Offline) return;
+  if(reply.type==Type::Event && reply.id==1 && named(reply,"HCAL_MARK")) {
+    if(!strcmp(reply.arguments,"code=OK") || !strcmp(reply.arguments,"code=SAVE_FAILED") ||
+       !strcmp(reply.arguments,"code=OUT_OF_RANGE") || !strcmp(reply.arguments,"code=NOT_READY")) {
+      copyText(message_,sizeof(message_),!strcmp(reply.arguments,"code=OK") ? "POINT_SAVED" : reply.arguments); refreshCalibration();
+      statusAt_=now-1000; // Read current phase/revision, including local HCAL_FILL.
+    }
+    return;
+  }
   if (operation_ && reply.id == operationRequest_.id && !strcmp(reply.name, operationRequest_.name)) {
     if (reply.type == Type::Ack && !strcmp(reply.arguments, "state=RUNNING")) {
       lastReply_ = now; copyText(message_, sizeof(message_), "RUNNING");
@@ -503,7 +574,7 @@ void ExecutionClient::handle(const Packet &reply, uint32_t now, Transport &trans
   if (stopSent_ && reply.id == stopRequest_.id && named(reply, "STOP")) {
     const char *text=reply.arguments; int64_t elapsed,pump;
     if(reply.type==Type::Done && !strncmp(text,"code=OK,",8) &&
-       (text+=8,takeInteger(text,"elapsed_ms=",0,UINT32_MAX,elapsed)) && takeInteger(text,"pump=",0,2,pump,true)) {
+       (text+=8,takeInteger(text,"elapsed_ms=",0,UINT32_MAX,elapsed)) && takeInteger(text,"pump=",0,3,pump,true)) {
       stoppedElapsed_=static_cast<uint32_t>(elapsed); stoppedPump_=static_cast<uint8_t>(pump); ++stopSequence_;
       heightActive_=encoder_=false;
       lastReply_ = now; stopping_ = stopSent_ = false;
@@ -527,10 +598,10 @@ void ExecutionClient::handle(const Packet &reply, uint32_t now, Transport &trans
   bool valid = false;
   if (phase_ == Hello && reply.type == Type::Done) {
     char expected[110];
-    snprintf(expected, sizeof(expected), "version=1,nonce=%lu,role=MOTION,features=EXEC3", static_cast<unsigned long>(session_));
+    snprintf(expected, sizeof(expected), "version=1,nonce=%lu,role=MOTION,features=EXEC6", static_cast<unsigned long>(session_));
     valid = !strcmp(reply.arguments, expected); if (valid) phase_ = Open;
   } else if (phase_ == Open && reply.type == Type::Done) {
-    valid = !strcmp(reply.arguments, "mode=EXEC3"); if (valid) phase_ = Sync;
+    valid = !strcmp(reply.arguments, "mode=EXEC6"); if (valid) phase_ = Sync;
   } else if (named(reply, "PING") && reply.type == Type::Done) valid = !strcmp(reply.arguments, "reply=PONG");
   else if (named(reply, "GET_STATUS") && reply.type == Type::Status) {
     int64_t homed, limit, position, busy, op, pump, pct,hcal,enc,revision;
@@ -540,7 +611,7 @@ void ExecutionClient::handle(const Packet &reply, uint32_t now, Transport &trans
       takeInteger(text, "pos=", -1000, 0, position) &&
       takeInteger(text, "busy=", 0, 1, busy) &&
       takeInteger(text, "op=", 0, UINT32_MAX, op) &&
-      takeInteger(text, "pump=", 0, 2, pump);
+      takeInteger(text, "pump=", 0, 3, pump);
     char phase[24] = {};
     if (valid) {
       const char *end = strchr(text, ',');
@@ -548,27 +619,28 @@ void ExecutionClient::handle(const Packet &reply, uint32_t now, Transport &trans
       valid = length > 6 && length < sizeof(phase)+6 && !strncmp(text,"phase=",6);
       if (valid) {
         memcpy(phase,text+6,length-6); phase[length-6]=0; text=end+1;
-        const char *phases[] = {"IDLE","HOMING","MOVING","DOSE","RUN_FOR","POSITIONING","LOWERING","FIRST","SECOND","RETURNING","HOMING_AFTER","HCAL_HOME","HCAL_PENDING","HCAL_FILL","HCAL_WAIT"};
+        const char *phases[] = {"IDLE","HOMING","MOVING","DOSE","RUN_FOR","POSITIONING","LOWERING","FIRST","SECOND","THIRD","RETURNING","HOMING_AFTER","HCAL_HOME","HCAL_PENDING","HCAL_FILL","HCAL_WAIT","BOOT_HOME","PRE_HOME","MAINTENANCE"};
         bool known=false;
         for(const char *candidate:phases) if(!strcmp(phase,candidate)) known=true;
         valid=known && takeInteger(text,"pct=",0,100,pct) && takeInteger(text,"hcal=",0,1,hcal) && takeInteger(text,"enc=",0,1,enc) && takeInteger(text,"rev=",0,UINT32_MAX,revision,true) &&
-              (busy ? op != 0 && strcmp(phase,"IDLE") != 0 : op == 0 && pump == 0 && (!strcmp(phase,"IDLE") || (hcal && !strcmp(phase,"HCAL_WAIT"))));
+              (busy ? (op != 0 || !strcmp(phase,"BOOT_HOME") || (hcal && (!strcmp(phase,"HCAL_PENDING") || !strcmp(phase,"HCAL_FILL")))) && strcmp(phase,"IDLE") != 0 : op == 0 && pump == 0 && (!strcmp(phase,"IDLE") || !strcmp(phase,"MAINTENANCE") || (hcal && !strcmp(phase,"HCAL_WAIT"))));
       }
     }
     if (valid) {
+      maintenance_=!strcmp(phase,"MAINTENANCE");
       homed_ = homed != 0; limit_ = limit != 0; position_ = static_cast<int32_t>(position);
       if(metadataKnown_&&static_cast<uint32_t>(revision)!=revision_) refreshCalibration();
       heightActive_=hcal!=0; encoder_=enc!=0;
       remoteBusy_ = busy != 0; pump_ = static_cast<uint8_t>(pump);
       progress_ = static_cast<unsigned>(pct); copyText(operationPhase_,sizeof(operationPhase_),phase);
-      if (phase_ == Sync && busy) requestStop();
+      if (phase_ == Sync && busy && strcmp(phase,"BOOT_HOME")) requestStop();
       phase_ = Ready;
     }
   } else if (named(reply, "GET_CALIBRATION") && reply.type == Type::Status) {
-    const char *text=reply.arguments; int64_t rate1,rate2,count,revision;
+    const char *text=reply.arguments; int64_t rate1,rate2,rate3,count,revision;
     valid=takeInteger(text,"r1_ul_s=",0,20000,rate1) && takeInteger(text,"r2_ul_s=",0,20000,rate2) &&
-          takeInteger(text,"points=",0,20,count) && takeInteger(text,"rev=",0,UINT32_MAX,revision,true) && (!rate1 || rate1>=100) && (!rate2 || rate2>=100);
-    if(valid) { rates_[0]=static_cast<uint32_t>(rate1); rates_[1]=static_cast<uint32_t>(rate2);
+          takeInteger(text,"r3_ul_s=",0,20000,rate3) && takeInteger(text,"points=",0,20,count) && takeInteger(text,"rev=",0,UINT32_MAX,revision,true) && (!rate1 || rate1>=100) && (!rate2 || rate2>=100) && (!rate3 || rate3>=100);
+    if(valid) { rates_[0]=static_cast<uint32_t>(rate1); rates_[1]=static_cast<uint32_t>(rate2); rates_[2]=static_cast<uint32_t>(rate3);
                 heightCount_=static_cast<unsigned>(count); revision_=static_cast<uint32_t>(revision); readPoint_=0; metadataKnown_=true; calibrationKnown_=count==0; }
   } else if(named(reply,"GET_HEIGHT") && reply.type==Type::Status) {
     const char *text=reply.arguments; int64_t index,volume,position,revision;

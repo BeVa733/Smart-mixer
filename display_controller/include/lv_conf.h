@@ -36,5 +36,8 @@ void *smart_mixer_lvgl_pool_alloc(size_t size);
 #define LV_FONT_MONTSERRAT_20 1
 #define LV_FONT_MONTSERRAT_28 1
 #define LV_FONT_DEFAULT &lv_font_montserrat_20
+#ifdef SMART_MIXER_FULL_UI
+#define LV_USE_QRCODE 1
+#endif
 
 #endif

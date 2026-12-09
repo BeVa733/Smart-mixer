@@ -148,17 +148,21 @@ def service(size=88):
 
 def c_array(name, image):
     w, h = image.size
-    data = bytearray()
+    colors = bytearray()
+    alpha = bytearray()
     for r, g, b, a in image.get_flattened_data() if hasattr(image, "get_flattened_data") else image.getdata():
-        data += bytes((b, g, r, a))  # lv_color32_t: blue, green, red, alpha
+        rgb565 = ((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3)
+        colors += bytes((rgb565 & 255, rgb565 >> 8))
+        alpha.append(a)
+    data = colors + alpha  # RGB565 plane, then A8 plane; no runtime decoder needed.
     lines = []
     for i in range(0, len(data), 24):
         lines.append("  " + ",".join("0x%02x" % x for x in data[i:i + 24]) + ",")
     body = "\n".join(lines)
     return (f"static const uint8_t {name}_map[] = {{\n{body}\n}};\n"
             f"const lv_image_dsc_t {name} = {{\n"
-            f"  .header = {{ .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_ARGB8888, .flags = 0,\n"
-            f"              .w = {w}, .h = {h}, .stride = {w * 4} }},\n"
+            f"  .header = {{ .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565A8, .flags = 0,\n"
+            f"              .w = {w}, .h = {h}, .stride = {w * 2} }},\n"
             f"  .data_size = sizeof({name}_map),\n"
             f"  .data = {name}_map,\n}};\n")
 

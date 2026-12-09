@@ -5,19 +5,23 @@
 
 namespace smart_mixer { namespace protocol {
 struct ExecutionCalibration {
-  uint32_t rateUlPerSecond[2] = {};
+  uint32_t rateUlPerSecond[3] = {};
   HeightSample heights[20] = {};
   uint8_t count = 0;
 };
-// EXEC3 is deliberately separate from DIAG and the earlier motion-only EXEC1.
+// EXEC6 is deliberately separate from DIAG and the earlier motion-only EXEC1.
 class ExecutionServer {
 public:
   void handle(const Packet &, uint32_t now, bool limit, Transport &);
+  void begin(uint32_t now, bool limit);
+  bool maintenanceRequired() const { return maintenance_; }
   int8_t tick(uint32_t now, bool limit, Transport &);
   bool setCalibration(const ExecutionCalibration &value);
   typedef bool (*PersistCalibration)(void *, const ExecutionCalibration &);
   void setPersistence(PersistCalibration callback, void *context) { persist_=callback; persistContext_=context; }
-  int8_t encoderStep(int8_t direction, bool limit);
+  // One quadrature cycle requests eight microsteps; tick emits them individually.
+  bool encoderTurn(int8_t direction);
+  bool requestHeightMark();
   bool heightActive() const { return heightActive_; }
   bool encoderEnabled() const { return encoder_; }
   const ExecutionCalibration &calibration() const { return calibration_; }
@@ -36,22 +40,26 @@ private:
   AsyncMotion motion_;
   RecipeExecution recipe_;
   ExecutionCalibration calibration_;
-  enum Kind { Idle, Motion, TimedPump, Drink, AfterHome, HeightHome, HeightPending, HeightFill } kind_ = Idle;
+  enum Kind { Idle, BootHome, BeforeOperation, Motion, TimedPump, Drink, AfterHome, HeightHome, HeightPending, HeightFill } kind_ = Idle;
   uint8_t pump_ = 0;
   uint32_t pumpAt_ = 0, pumpDuration_ = 0, stepAt_ = 0, now_ = 0;
   PersistCalibration persist_=nullptr;
   void *persistContext_=nullptr;
   uint32_t revision_=0;
-  bool heightActive_=false, encoder_=false;
+  bool heightActive_=false, encoder_=false, maintenance_=false;
   uint8_t heightPump_=0;
+  int16_t encoderPending_=0;
+  bool heightMarkRequested_=false;
   uint16_t heightMl_=5;
   bool persist(const ExecutionCalibration &next);
+  const char *markHeight();
   const char *service(const Packet &, uint32_t now);
   const char *result_ = "NONE";
   const char *pumpPhase_ = "IDLE";
   void stop(const char *reason);
-  const char *startPump(const Packet &, uint32_t now);
-  const char *startRecipe(const Packet &, uint32_t now);
+  const char *startPump(const Packet &, uint32_t now, bool validateOnly=false);
+  const char *startRecipe(const Packet &, uint32_t now, bool validateOnly=false);
+  const char *prepareOperation(const Packet &, uint32_t now, bool limit);
   void expire(uint32_t now, Transport &);
   void finish(Transport &);
   void save(const Packet &, const Packet &);
@@ -66,7 +74,11 @@ public:
   bool requestMove(int32_t steps);
   bool requestDose(uint8_t pump, uint32_t volumeUl);
   bool requestRunFor(uint8_t pump, uint32_t durationMs);
-  bool requestMix(uint32_t volume1Ul, uint32_t volume2Ul, uint8_t firstPump, bool layered);
+  bool requestMix(uint32_t volume1Ul, uint32_t volume2Ul, uint8_t firstPump, bool layered) {
+    return requestMix(volume1Ul, volume2Ul, 0, firstPump, false, layered);
+  }
+  bool requestMix(uint32_t volume1Ul, uint32_t volume2Ul, uint32_t volume3Ul,
+                  uint8_t firstPump, bool reverseOrder, bool layered);
   bool requestService(const char *name, const char *arguments);
   void refreshCalibration() { calibrationKnown_=false; metadataKnown_=false; readPoint_=0; }
   bool heightActive() const { return heightActive_; }
@@ -80,6 +92,7 @@ public:
   bool ready() const { return phase_ == Ready; }
   bool busy() const { return operation_ != 0 || queued_ != None || remoteBusy_ || stopping_; }
   bool homed() const { return homed_; }
+  bool maintenanceRequired() const { return maintenance_; }
   bool limit() const { return limit_; }
   int32_t position() const { return position_; }
   uint32_t session() const { return session_; }
@@ -88,14 +101,14 @@ public:
   unsigned progress() const { return progress_; }
   uint8_t pump() const { return pump_; }
   bool calibrationKnown() const { return calibrationKnown_; }
-  uint32_t rateUlPerSecond(unsigned pump) const { return pump >= 1 && pump <= 2 ? rates_[pump-1] : 0; }
+  uint32_t rateUlPerSecond(unsigned pump) const { return pump >= 1 && pump <= 3 ? rates_[pump-1] : 0; }
   unsigned heightCount() const { return heightCount_; }
 private:
   enum Phase { Offline, Hello, Open, Sync, Ready } phase_ = Offline;
   enum Action { None, Home, Move, Dose, RunFor, Mix, Service } queued_ = None;
   Packet service_, operationRequest_, stopRequest_;
   bool waiting_ = false, stopping_ = false, stopSent_ = false;
-  bool homed_ = false, limit_ = false, remoteBusy_ = false;
+  bool homed_ = false, limit_ = false, remoteBusy_ = false, maintenance_=false;
   int32_t position_ = 0, move_ = 0;
   char queuedArgs_[100] = {}, queuedName_[25] = {};
   bool calibrationKnown_ = false, metadataKnown_=false, heightActive_=false, encoder_=false;
@@ -103,7 +116,7 @@ private:
   unsigned readPoint_=0;
   uint32_t revision_=0, stopSequence_=0, stoppedElapsed_=0;
   uint8_t stoppedPump_=0;
-  uint32_t rates_[2] = {};
+  uint32_t rates_[3] = {};
   unsigned heightCount_ = 0, progress_ = 0;
   uint8_t pump_ = 0;
   char operationPhase_[24] = "IDLE";

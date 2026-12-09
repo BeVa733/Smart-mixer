@@ -1,4 +1,5 @@
 #include "TouchKeyboard.h"
+#include "UiTheme.h"
 #include <string.h>
 #include <string>
 LV_FONT_DECLARE(mixer_font_16);
@@ -34,11 +35,11 @@ void TouchKeyboard::open(lv_obj_t *field) {
   if(overlay_) return;
   original_=field;
   overlay_=lv_obj_create(lv_layer_top()); lv_obj_set_size(overlay_,800,480); lv_obj_set_pos(overlay_,0,0);
-  lv_obj_set_style_text_font(overlay_,&font_,0);
+  ui_theme::page(overlay_);lv_obj_set_style_text_font(overlay_,&font_,0);
   lv_obj_set_style_pad_all(overlay_,8,0); lv_obj_remove_flag(overlay_,LV_OBJ_FLAG_SCROLLABLE);
   auto button=[this](const char *name,int x) {
     auto *b=lv_button_create(overlay_); lv_obj_set_pos(b,x,0); lv_obj_set_size(b,160,44);
-    auto *label=lv_label_create(b); lv_label_set_text(label,name); lv_obj_center(label); return b;
+    ui_theme::button(b);auto *label=lv_label_create(b); lv_label_set_text(label,name); lv_obj_center(label); return b;
   };
   auto *done=button("Готово",0); auto *cancel=button("Отмена",170); auto *language=button("РУС / ENG",340); auto *shift=button("Аа",510); lv_obj_set_width(shift,90);
   stop_=button("Стоп",610); lv_obj_set_style_bg_color(stop_,lv_color_hex(0xBA384B),0); setBusy(busy_);
@@ -49,8 +50,14 @@ void TouchKeyboard::open(lv_obj_t *field) {
   lv_textarea_set_max_length(edit_,lv_textarea_get_max_length(field));
   const char *accepted=lv_textarea_get_accepted_chars(field);
   lv_textarea_set_accepted_chars(edit_,accepted); lv_textarea_set_text(edit_,lv_textarea_get_text(field));
+  ui_theme::field(edit_);
   keyboard_=lv_keyboard_create(overlay_); lv_obj_set_align(keyboard_,LV_ALIGN_TOP_LEFT); lv_obj_set_pos(keyboard_,0,148); lv_obj_set_size(keyboard_,770,305);
   lv_obj_set_style_text_font(keyboard_,&font_,LV_PART_ITEMS);
+  lv_obj_set_style_bg_color(keyboard_,lv_color_hex(ui_theme::background),0);
+  lv_obj_set_style_bg_color(keyboard_,lv_color_hex(ui_theme::surface),LV_PART_ITEMS);
+  lv_obj_set_style_text_color(keyboard_,lv_color_hex(ui_theme::text),LV_PART_ITEMS);
+  lv_obj_set_style_bg_color(keyboard_,lv_color_hex(ui_theme::teal),static_cast<lv_style_selector_t>(LV_PART_ITEMS)|static_cast<lv_style_selector_t>(LV_STATE_PRESSED));
+  lv_obj_set_style_radius(keyboard_,10,LV_PART_ITEMS);
   lv_keyboard_set_map(keyboard_,LV_KEYBOARD_MODE_USER_1,russian,controls);
   lv_keyboard_set_map(keyboard_,LV_KEYBOARD_MODE_USER_2,russianUpper,controls);
   lv_keyboard_set_textarea(keyboard_,edit_);
